@@ -2,12 +2,13 @@
 # wget -qO - https://raw.githubusercontent.com/popking159/QuranKareem/refs/heads/main/myinstaller.sh | /bin/sh
 # =========================================================================
 # QuranKareem Auto-Installer / Updater
-# Architecture-Aware and Python-Aware Downloader
+# Universal Pure-Python Package Downloader
 # =========================================================================
 
 PLUGIN_NAME="QuranKareem"
 PKG_BASE="enigma2-plugin-extensions-qurankareem"
-VERSION="1.0.0"
+VERSION="2.0.0"
+ARCH="all"
 USERNAME="popking159"
 REPO="QuranKareem"
 
@@ -22,8 +23,6 @@ TMP_DIR="/var/volatile/tmp"
 [ -d "$TMP_DIR" ] || TMP_DIR="/tmp"
 
 PKG_MANAGER=""
-PY_VER=""
-ARCH=""
 
 log() {
     # Automatically colorize based on the log tag
@@ -56,74 +55,21 @@ else
 fi
 log "[INFO] Package manager detected: ${PKG_MANAGER}"
 
-# 2. Detect Python Version
-if has_cmd python3; then
-    PY_VER=$(python3 -c 'import sys; print("%d.%d" % (sys.version_info.major, sys.version_info.minor))' 2>/dev/null)
-elif has_cmd python; then
-    PY_VER=$(python -c 'import sys; print("%d.%d" % (sys.version_info.major, sys.version_info.minor))' 2>/dev/null)
+# 2. Verify Python 3 Availability
+if ! has_cmd python3; then
+    log "[ERROR] Python 3 is required!"
+    exit 1
 fi
+log "[INFO] Python 3 detected."
 
-# Fallback for Python version from enigma.info
-if [ -z "$PY_VER" ] && [ -f /usr/lib/enigma.info ]; then
-    PY_VER_RAW=$(grep "^python=" /usr/lib/enigma.info | cut -d"=" -f2 | tr -d "'\"")
-    if [ -n "$PY_VER_RAW" ]; then
-        PY_VER=$(echo "$PY_VER_RAW" | cut -d"." -f1,2)
-    fi
-fi
-log "[INFO] Detected Python Version: Python $PY_VER"
-
-# 3. Detect STB Architecture safely
-if has_cmd opkg && opkg print-architecture >/dev/null 2>&1; then
-    if opkg print-architecture | grep -q "cortexa15hf-neon-vfpv4"; then
-        ARCH="cortexa15hf-neon-vfpv4"
-    elif opkg print-architecture | grep -q "armv7ahf-neon"; then
-        ARCH="armv7ahf-neon"
-    elif opkg print-architecture | grep -q "aarch64"; then
-        ARCH="aarch64"
-    fi
-fi
-
-if [ -z "$ARCH" ] && [ -f /usr/lib/enigma.info ]; then
-    INFO_ARCH=$(grep "^architecture=" /usr/lib/enigma.info | cut -d"=" -f2 | tr -d "'\"")
-    case "$INFO_ARCH" in
-        cortexa15hf-neon-vfpv4|armv7ahf-neon|aarch64) ARCH="$INFO_ARCH" ;;
-    esac
-fi
-
-if [ -z "$ARCH" ] && [ -f /etc/opkg/arch.conf ]; then
-    if grep -q "cortexa15hf-neon-vfpv4" /etc/opkg/arch.conf; then ARCH="cortexa15hf-neon-vfpv4"
-    elif grep -q "armv7ahf-neon" /etc/opkg/arch.conf; then ARCH="armv7ahf-neon"
-    elif grep -q "aarch64" /etc/opkg/arch.conf; then ARCH="aarch64"
-    fi
-fi
-
-if [ -z "$ARCH" ]; then
-    UNAME_M=$(uname -m)
-    case "$UNAME_M" in
-        aarch64|arm64) ARCH="aarch64" ;;
-        armv7l|arm*) ARCH="cortexa15hf-neon-vfpv4" ;;
-    esac
-fi
-
-log "[INFO] Detected Architecture: ${ARCH:-Unknown}"
-
-case "$ARCH" in
-    cortexa15hf-neon-vfpv4|armv7ahf-neon|aarch64)
-        ;;
-    *)
-        log "[ERROR] Unsupported STB architecture: '$ARCH'. Aborting installation."
-        exit 1
-        ;;
-esac
-
-# 4. Construct IPK File Name and Download URL
-IPK_NAME="${PKG_BASE}_${VERSION}_${ARCH}_py${PY_VER}.ipk"
+# 3. Construct IPK File Name and Download URL
+IPK_NAME="${PKG_BASE}_${VERSION}_${ARCH}.ipk"
 PLUGIN_URL="https://raw.githubusercontent.com/${USERNAME}/${REPO}/main/${IPK_NAME}"
 TMP_FILE="$TMP_DIR/$IPK_NAME"
 
 log "[INFO] Target Package: $IPK_NAME"
 
-# 5. Download IPK Archive
+# 4. Download IPK Archive
 log "[INFO] Downloading IPK package from GitHub..."
 rm -f "$TMP_FILE"
 
@@ -134,12 +80,12 @@ elif has_cmd curl; then
 fi
 
 if [ ! -s "$TMP_FILE" ] || grep -q -i "<html" "$TMP_FILE" || grep -q "404: Not Found" "$TMP_FILE"; then
-    log "[ERROR] Download failed! The compiled package for $ARCH and Python $PY_VER does not exist on GitHub."
+    log "[ERROR] Download failed! Package $IPK_NAME could not be fetched from GitHub."
     rm -f "$TMP_FILE"
     exit 1
 fi
 
-# 6. Install the IPK
+# 5. Install the IPK
 log "[INFO] Installing package..."
 if [ "$PKG_MANAGER" = "opkg" ]; then
     opkg install --force-reinstall --force-overwrite "$TMP_FILE"
@@ -154,13 +100,13 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-# 7. Cleanup and Finalize
+# 6. Cleanup and Finalize
 rm -f "$TMP_FILE"
 sync
 
 echo -e "${GREEN}====================================================${NC}"
 echo -e "${GREEN}          $PLUGIN_NAME INSTALLATION COMPLETE        ${NC}"
 echo -e "${GREEN}====================================================${NC}"
-log "[OK] Installed successfully for $ARCH (Python $PY_VER)."
+log "[OK] Installed successfully (Universal Pure-Python / $ARCH)."
 
 exit 0
