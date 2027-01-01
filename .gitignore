@@ -1,0 +1,22 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Legacy compiled artifacts
+*.so
+*.c
+*.o
+
+# Build outputs
+dist/
+build/
+*.ipk
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

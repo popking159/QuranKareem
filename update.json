@@ -1,5 +1,7 @@
 {
-    "version": "2.0.0",
-    "changelog": "- تسجيل الخطوط بشكل صحيح لمنع اختفاء النصوص.\n- التحويل إلى حزمة Python شاملة لجميع الأجهزة والإصدارات (all) بدون ملفات so.",
-    "script_url": "https://raw.githubusercontent.com/popking159/QuranKareem/main/myinstaller.sh"
+    "version": "2.1.0",
+    "changelog": "- الترقية إلى الإصدار 2.1.0\n- دعم كامل لبايثون 3.15 (تم التحقق عبر Python 3.12 - 3.15)\n- رفع ملفات الإضافة المصدرية إلى GitHub وحذف ملفات .ipk القديمة من المستودع\n- تفعيل GitHub Actions Workflow و GitHub Releases مع روابط التحميل من أحدث إصدار (Latest Release)\n- تحديث المثبت التلقائي myinstaller.sh للتحميل مباشرة من أحدث إصدار على GitHub Releases\n- تسجيل الخطوط بشكل صحيح لمنع اختفاء النصوص مع حزمة بايثون شاملة (Architecture: all)",
+    "script_url": "https://raw.githubusercontent.com/popking159/QuranKareem/main/myinstaller.sh",
+    "release_url": "https://github.com/popking159/QuranKareem/releases/latest",
+    "download_url": "https://github.com/popking159/QuranKareem/releases/latest/download/enigma2-plugin-extensions-qurankareem_all.ipk"
 }

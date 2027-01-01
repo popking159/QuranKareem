@@ -1,0 +1,407 @@
+# ==============================================================================
+# QuranKareem — Validate, Build Universal IPK & Publish GitHub Release
+# ==============================================================================
+#
+# Full Description:
+#   This CI/CD workflow automates quality verification, universal pure-Python
+#   IPK packaging, and GitHub Release publishing for the QuranKareem Enigma2
+#   plugin (Holy Quran recitation browser, player, favorites, downloader,
+#   bouquet creator, automatic FHD/WQHD scaling, and robust font registration
+#   powered by MP3Quran API v3).
+#
+# Triggers:
+#   - push to 'main' when plugin sources, packaging scripts, update.json,
+#     myinstaller.sh, or this workflow file change
+#   - push of version tags matching 'v*' (e.g., v2.1.0)
+#   - manual 'workflow_dispatch' with optional extra release notes and
+#     prerelease toggle
+#
+# Pipeline Stages:
+#   1. validate (Python 3.12, 3.13, 3.14, 3.15 matrix):
+#        - Compiles every plugin .py file with SyntaxWarning treated as an error
+#        - Runs AST compatibility checks for removed/deprecated Python 3.15 APIs
+#          (removed stdlib imports, codecs.open, datetime.utcnow, control flow
+#          inside finally blocks / PEP 765)
+#        - Ensures plugin.py PLUGIN_VERSION matches update.json["version"]
+#        - Ensures update.json includes version, changelog, script_url,
+#          release_url, and download_url
+#        - Validates POSIX shell syntax for myinstaller.sh & scripts/build_ipk.sh
+#   2. build-and-release:
+#        - Builds universal Architecture: all IPK packages (no toolchains!)
+#          * enigma2-plugin-extensions-qurankareem_<VERSION>_all.ipk
+#          * enigma2-plugin-extensions-qurankareem_all.ipk (stable latest alias)
+#          * SHA256SUMS.txt
+#        - Verifies archive integrity, control metadata, required plugin files,
+#          font/img assets, and zero compiled or cache artifacts
+#          (.so/.pyc/.pyo/.c/__pycache__)
+#        - Uploads build artifacts to the workflow run
+#        - Generates full Markdown release notes and creates/updates the
+#          GitHub Release 'v<VERSION>' with latest-release download links
+# ==============================================================================
+
+name: Validate, Build IPK & Publish GitHub Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "usr/lib/enigma2/python/Plugins/Extensions/QuranKareem/**"
+      - "scripts/build_ipk.sh"
+      - "update.json"
+      - "myinstaller.sh"
+      - ".github/workflows/release.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Optional extra notes appended to the GitHub Release body"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Publish this release as a pre-release instead of latest"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  PLUGIN_DIR: "usr/lib/enigma2/python/Plugins/Extensions/QuranKareem"
+  PKG_BASE: "enigma2-plugin-extensions-qurankareem"
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Job 1: Validate Python 3.12 - 3.15 compatibility, metadata, and shell scripts
+  # ----------------------------------------------------------------------------
+  validate:
+    name: "Validate Python ${{ matrix.python-version }} & Scripts"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Compile all plugin Python modules (SyntaxWarning as error)
+        run: |
+          python --version
+          python -W error::SyntaxWarning - "$PLUGIN_DIR" <<'PYEOF'
+          import glob, os, py_compile, sys
+
+          root = sys.argv[1]
+          files = sorted(glob.glob(os.path.join(root, "**", "*.py"), recursive=True))
+          if not files:
+              raise SystemExit(f"No .py files found in {root}")
+          for path in files:
+              py_compile.compile(path, doraise=True)
+          print(f"[OK] Compiled {len(files)} Python modules cleanly in {root}.")
+          PYEOF
+
+      - name: Run AST compatibility & version consistency checks
+        run: |
+          python - "$PLUGIN_DIR" "update.json" <<'PYEOF'
+          import ast, glob, json, os, re, sys
+
+          plugin_dir, update_path = sys.argv[1], sys.argv[2]
+          removed_stdlib = {
+              "aifc", "audioop", "cgi", "cgitb", "chunk", "crypt", "distutils",
+              "imghdr", "imp", "mailcap", "msilib", "nis", "nntplib", "ossaudiodev",
+              "pipes", "pkg_resources", "sndhdr", "spwd", "sunau", "telnetlib",
+              "uu", "xdrlib", "sre_compile", "sre_parse", "sre_constants",
+          }
+
+          errors = []
+          for path in sorted(glob.glob(os.path.join(plugin_dir, "**", "*.py"), recursive=True)):
+              rel = os.path.relpath(path)
+              with open(path, "r", encoding="utf-8") as fh:
+                  src = fh.read()
+              tree = ast.parse(src, filename=rel)
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          top = alias.name.split(".")[0]
+                          if top in removed_stdlib:
+                              errors.append(f"{rel}:{node.lineno}: removed stdlib import '{alias.name}'")
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      top = node.module.split(".")[0]
+                      if top in removed_stdlib:
+                          errors.append(f"{rel}:{node.lineno}: removed stdlib import from '{node.module}'")
+                  elif isinstance(node, ast.Attribute) and node.attr in ("utcnow", "utcfromtimestamp", "getdefaultlocale", "wrap_socket", "getargspec", "isAlive"):
+                      errors.append(f"{rel}:{node.lineno}: deprecated/removed attribute '.{node.attr}'")
+                  elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                      if (
+                          node.func.attr == "open"
+                          and isinstance(node.func.value, ast.Name)
+                          and node.func.value.id == "codecs"
+                      ):
+                          errors.append(f"{rel}:{node.lineno}: deprecated codecs.open() usage")
+                  elif isinstance(node, ast.Try) and node.finalbody:
+                      for sub in node.finalbody:
+                          for inner in ast.walk(sub):
+                              if isinstance(inner, (ast.Return, ast.Break, ast.Continue)):
+                                  errors.append(f"{rel}:{inner.lineno}: {type(inner).__name__} inside finally (PEP 765)")
+
+          with open(os.path.join(plugin_dir, "plugin.py"), "r", encoding="utf-8") as fh:
+              m = re.search(r'^PLUGIN_VERSION\s*=\s*["\']([^"\']+)["\']', fh.read(), re.MULTILINE)
+          if not m:
+              errors.append("PLUGIN_VERSION not found in plugin.py")
+              plugin_ver = ""
+          else:
+              plugin_ver = m.group(1).strip()
+
+          with open(update_path, "r", encoding="utf-8") as fh:
+              update_data = json.load(fh)
+          update_ver = str(update_data.get("version", "")).strip()
+
+          if plugin_ver != update_ver:
+              errors.append(f"Version mismatch: plugin.py={plugin_ver!r} vs update.json={update_ver!r}")
+
+          for req_key in ("version", "changelog", "script_url", "release_url", "download_url"):
+              if not update_data.get(req_key):
+                  errors.append(f"update.json missing required key: {req_key}")
+
+          if errors:
+              raise SystemExit("Compatibility check failed:\n  - " + "\n  - ".join(errors))
+
+          print(f"[OK] Python compatibility & version check passed (v{plugin_ver}).")
+          PYEOF
+
+      - name: Validate shell scripts syntax
+        run: |
+          sh -n myinstaller.sh
+          bash -n scripts/build_ipk.sh
+          echo "[OK] Shell scripts syntax valid."
+
+  # ----------------------------------------------------------------------------
+  # Job 2: Build universal pure-Python IPK, verify contents & publish Release
+  # ----------------------------------------------------------------------------
+  build-and-release:
+    name: "Build Universal IPK & Publish Release"
+    runs-on: ubuntu-latest
+    needs: validate
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract plugin version
+        id: meta
+        run: |
+          VERSION="$(python3 - "${PLUGIN_DIR}/plugin.py" <<'PYEOF'
+          import re, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              m = re.search(r'^PLUGIN_VERSION\s*=\s*["\']([^"\']+)["\']', fh.read(), re.MULTILINE)
+          if not m:
+              raise SystemExit("PLUGIN_VERSION not found in plugin.py")
+          print(m.group(1).strip())
+          PYEOF
+          )"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected version: ${VERSION} (tag: v${VERSION})"
+
+      - name: Build universal Architecture:all IPK packages
+        run: |
+          chmod +x scripts/build_ipk.sh myinstaller.sh
+          bash scripts/build_ipk.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Verify built IPK integrity & metadata
+        run: |
+          IPK="dist/${PKG_BASE}_${{ steps.meta.outputs.version }}_all.ipk"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+
+          echo "=== ar members ==="
+          ar t "$IPK"
+          (cd "$VERIFY_DIR" && ar x "$GITHUB_WORKSPACE/$IPK")
+
+          echo "=== CONTROL/control ==="
+          mkdir -p "$VERIFY_DIR/ctrl"
+          tar -xzf "$VERIFY_DIR/control.tar.gz" -C "$VERIFY_DIR/ctrl"
+          cat "$VERIFY_DIR/ctrl/control"
+
+          grep -q "^Architecture: all$" "$VERIFY_DIR/ctrl/control"
+          grep -q "^Version: ${{ steps.meta.outputs.version }}$" "$VERIFY_DIR/ctrl/control"
+
+          python3 - "$VERIFY_DIR/data.tar.gz" <<'PYEOF'
+          import sys, tarfile
+
+          plugin_base = "./usr/lib/enigma2/python/Plugins/Extensions/QuranKareem/"
+          with tarfile.open(sys.argv[1], "r:gz") as dt:
+              names = [m.name for m in dt.getmembers() if m.isfile()]
+
+          bad = [
+              n for n in names
+              if "__pycache__" in n
+              or n.endswith((".so", ".pyc", ".pyo", ".c", ":Zone.Identifier"))
+              or n.endswith(("myinstaller.sh", "update.json"))
+          ]
+          if bad:
+              raise SystemExit(f"Forbidden files found in IPK: {bad}")
+
+          required_files = (
+              "__init__.py", "plugin.py", "config.py", "bouquets.py",
+              "downloader.py", "provider.py", "screens.py", "skins.py",
+              "user_agents.json", "font/almarai.ttf",
+          )
+          for req in required_files:
+              if plugin_base + req not in names:
+                  raise SystemExit(f"Missing required plugin file in IPK: {plugin_base + req}")
+
+          img_files = [n for n in names if n.startswith(plugin_base + "img/") and n.endswith(".png")]
+          if not img_files:
+              raise SystemExit("No PNG assets found in img/ inside IPK")
+
+          print(f"[OK] Verified {len(names)} packaged files ({len(img_files)} PNG assets).")
+          PYEOF
+          echo "[OK] IPK verification passed ($(wc -c < "$IPK") bytes)."
+
+      - name: Upload IPK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: "qurankareem-v${{ steps.meta.outputs.version }}-ipk"
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Generate full release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_NOTES: ${{ github.event.inputs.release_notes || '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+
+          ver = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          extra = os.environ.get("EXTRA_NOTES", "").strip()
+
+          with open("update.json", "r", encoding="utf-8") as fh:
+              upd = json.load(fh)
+          changelog = str(upd.get("changelog", "")).strip()
+
+          with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
+              checksums = fh.read().strip()
+
+          notes = [
+              f"## QuranKareem {tag} — Universal Pure-Python Enigma2 Quran Player",
+              "",
+              "QuranKareem is a pure-Python Enigma2 plugin by **MNASR** for browsing, streaming, downloading, and bookmarking Holy Quran recitations powered by MP3Quran API v3 — with automatic FHD (1920x1080) & WQHD (2560x1440) scaling, reliable bundled font registration, and bouquet integration.",
+              "",
+              "### What's New",
+              changelog,
+          ]
+          if extra:
+              notes += ["", "### Additional Notes", extra]
+
+          notes += [
+              "",
+              "### Highlights",
+              "- **Universal `all` architecture** — no `.so` binaries or cross-compilation toolchains required.",
+              "- **Python 3.15 Support** — CI-validated across Python **3.12, 3.13, 3.14, and 3.15** (supports **3.8 – 3.15+**).",
+              "- **Reliable Font Registration** — safe 4/5-arg `addFont()` registration with `getFontFaces()` fallback to prevent missing or invisible Arabic text.",
+              "- **Clean Upgrades** — `postinst` automatically clears stale `.so`, `.pyc`, `.pyo`, and `__pycache__` files from older v1.x installs.",
+              "- **Latest-Release Installer** — `myinstaller.sh` downloads directly from the latest GitHub Release.",
+              "",
+              "### Compatibility",
+              "| Requirement | Supported |",
+              "| :--- | :--- |",
+              "| **Package Architecture** | `all` (Universal pure Python — no `.so` compilation required) |",
+              "| **Receiver Architectures** | `aarch64`, `armv7ahf-neon`, `cortexa15hf-neon-vfpv4`, `mips32el`, and more |",
+              "| **Python Versions** | Python **3.8 – 3.15+** (CI-validated on **3.12, 3.13, 3.14, 3.15**) |",
+              "| **Supported Images** | OpenATV, OpenPLi, OpenBH, OpenViX, OpenSPA, Egami, PurE2, OpenDroid, DreamOS |",
+              "| **Package Managers** | `opkg` & `apt`/`dpkg` |",
+              "",
+              "### Quick Install (Always Fetches Latest Release)",
+              "Run this single command via Telnet / SSH on your Enigma2 receiver:",
+              "```sh",
+              f"wget -qO - https://raw.githubusercontent.com/{repo}/main/myinstaller.sh | /bin/sh",
+              "```",
+              "",
+              "### Direct Downloads",
+              f"- **Latest Release (Permanent Link):** https://github.com/{repo}/releases/latest/download/enigma2-plugin-extensions-qurankareem_all.ipk",
+              f"- **Versioned Package ({tag}):** https://github.com/{repo}/releases/download/{tag}/enigma2-plugin-extensions-qurankareem_{ver}_all.ipk",
+              f"- **Checksums:** https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt",
+              "",
+              "### Manual Installation",
+              "```sh",
+              f"wget -O /tmp/enigma2-plugin-extensions-qurankareem_{ver}_all.ipk \\",
+              f"  https://github.com/{repo}/releases/download/{tag}/enigma2-plugin-extensions-qurankareem_{ver}_all.ipk",
+              f"opkg install --force-reinstall --force-overwrite /tmp/enigma2-plugin-extensions-qurankareem_{ver}_all.ipk",
+              "# Restart Enigma2 (GUI) after installation",
+              "```",
+              "",
+              "### SHA-256 Checksums",
+              "```text",
+              checksums,
+              "```",
+          ]
+
+          with open("dist/RELEASE_NOTES.md", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(notes) + "\n")
+          print("[OK] Generated dist/RELEASE_NOTES.md")
+          PYEOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: |
+          PRERELEASE_FLAG="--latest"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+              PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Updating existing release $TAG..."
+              gh release upload "$TAG" dist/*.ipk dist/SHA256SUMS.txt --clobber
+              gh release edit "$TAG" \
+                  --title "QuranKareem v${VERSION}" \
+                  --notes-file dist/RELEASE_NOTES.md \
+                  $PRERELEASE_FLAG
+          else
+              echo "Creating new release $TAG..."
+              gh release create "$TAG" dist/*.ipk dist/SHA256SUMS.txt \
+                  --title "QuranKareem v${VERSION}" \
+                  --notes-file dist/RELEASE_NOTES.md \
+                  --target "${{ github.sha }}" \
+                  $PRERELEASE_FLAG
+          fi
+
+          REL_URL="$(gh release view "$TAG" --json url --jq .url)"
+          {
+              echo "### QuranKareem Release Published"
+              echo ""
+              echo "| Field | Value |"
+              echo "| :--- | :--- |"
+              echo "| **Tag** | \`${TAG}\` |"
+              echo "| **Release URL** | ${REL_URL} |"
+              echo "| **Latest Download** | https://github.com/${{ github.repository }}/releases/latest/download/${PKG_BASE}_all.ipk |"
+              echo "| **Installer** | \`wget -qO - https://raw.githubusercontent.com/${{ github.repository }}/main/myinstaller.sh \\| /bin/sh\` |"
+              echo ""
+              echo "#### Checksums"
+              echo '```text'
+              cat dist/SHA256SUMS.txt
+              echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
